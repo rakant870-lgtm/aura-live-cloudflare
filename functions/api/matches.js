@@ -1,5 +1,10 @@
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const STALE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const REQUEST_SPACING_MS = 650;
+const MAX_RETRIES_ON_429 = 1;
+
 const memoryCache = new Map();
+const inFlightRequests = new Map();
 
 const LEAGUE_IDS = {
   saudi: [307],
@@ -24,6 +29,112 @@ function jsonResponse(body, status = 200, extraHeaders = {}) {
   });
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractRateHeaders(headers) {
+  const minuteRemainingRaw =
+    headers.get("x-ratelimit-remaining") ||
+    headers.get("X-RateLimit-Remaining");
+  const dailyRemainingRaw =
+    headers.get("x-ratelimit-requests-remaining") ||
+    headers.get("X-RateLimit-Requests-Remaining");
+
+  const minuteRemaining =
+    minuteRemainingRaw !== null && minuteRemainingRaw !== ""
+      ? Number(minuteRemainingRaw)
+      : null;
+  const dailyRemaining =
+    dailyRemainingRaw !== null && dailyRemainingRaw !== ""
+      ? Number(dailyRemainingRaw)
+      : null;
+
+  return {
+    minuteRemaining: Number.isFinite(minuteRemaining) ? minuteRemaining : null,
+    dailyRemaining: Number.isFinite(dailyRemaining) ? dailyRemaining : null
+  };
+}
+
+function mergeRateInfo(current, incoming) {
+  return {
+    minuteRemaining:
+      incoming.minuteRemaining !== null
+        ? current.minuteRemaining === null
+          ? incoming.minuteRemaining
+          : Math.min(current.minuteRemaining, incoming.minuteRemaining)
+        : current.minuteRemaining,
+    dailyRemaining:
+      incoming.dailyRemaining !== null
+        ? current.dailyRemaining === null
+          ? incoming.dailyRemaining
+          : Math.min(current.dailyRemaining, incoming.dailyRemaining)
+        : current.dailyRemaining
+  };
+}
+
+function normalizeApiErrors(errors) {
+  if (!errors) return [];
+  if (Array.isArray(errors)) {
+    return errors.map((e) => String(e || "").trim()).filter(Boolean);
+  }
+  if (typeof errors === "object") {
+    return Object.entries(errors)
+      .map(([k, v]) => `${k}: ${String(v || "").trim()}`)
+      .filter((s) => s.trim() !== ":");
+  }
+  const single = String(errors).trim();
+  return single ? [single] : [];
+}
+
+function classifyProviderError(detailList, httpStatus) {
+  const joined = detailList.join(" | ").toLowerCase();
+
+  if (httpStatus === 429 || /rate limit|too many requests|requests per minute/i.test(joined)) {
+    return {
+      code: "RATE_LIMIT",
+      status: 429,
+      message: "تم تجاوز حد الطلبات في الدقيقة لدى مزود API-Football. يُعاد المحاولة تلقائيًا."
+    };
+  }
+  if (
+    /daily|quota|limit exceeded|request limit|requests limit|plan/i.test(joined) &&
+    !/minute/i.test(joined)
+  ) {
+    return {
+      code: "QUOTA_EXCEEDED",
+      status: 429,
+      message: "تم استنفاد حصة الطلبات اليومية في حساب API-Football."
+    };
+  }
+  if (httpStatus === 401 || httpStatus === 403 || /apikey|token|suspended|disabled|access denied/i.test(joined)) {
+    return {
+      code: "AUTH_ERROR",
+      status: 502,
+      message: "مشكلة في صلاحية مفتاح API-Football أو حالة الاشتراك."
+    };
+  }
+  if (/html_response_/i.test(joined)) {
+    return {
+      code: "UPSTREAM_HTML",
+      status: 502,
+      message: "مزود البيانات أعاد صفحة HTML بدل JSON."
+    };
+  }
+  if (/invalid_json_/i.test(joined)) {
+    return {
+      code: "INVALID_JSON",
+      status: 502,
+      message: "تعذر تحليل استجابة JSON القادمة من مزود API-Football."
+    };
+  }
+  return {
+    code: "API_ERROR",
+    status: httpStatus >= 400 ? httpStatus : 502,
+    message: detailList.length ? detailList.join(" | ") : "تعذر جلب المباريات من مزود البيانات."
+  };
+}
+
 async function safeParseJson(res) {
   const rawText = await res.text();
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
@@ -34,14 +145,83 @@ async function safeParseJson(res) {
     trimmed.startsWith("<html");
 
   if (looksLikeHtml) {
-    throw new Error(`HTML_RESPONSE_${res.status}`);
+    const err = new Error(`HTML_RESPONSE_${res.status}`);
+    err.code = "UPSTREAM_HTML";
+    err.httpStatus = res.status;
+    throw err;
   }
 
   try {
     return JSON.parse(rawText);
   } catch {
-    throw new Error(`INVALID_JSON_${res.status}`);
+    const err = new Error(`INVALID_JSON_${res.status}`);
+    err.code = "INVALID_JSON";
+    err.httpStatus = res.status;
+    throw err;
   }
+}
+
+async function fetchLeagueFixturesSequential(date, leagueId, key, rateState) {
+  const cacheKey = `league:${date}:${leagueId}`;
+  const now = Date.now();
+  const cached = memoryCache.get(cacheKey);
+  if (cached && now - cached.ts < CACHE_TTL_MS) {
+    return { fixtures: cached.data, fromCache: true };
+  }
+
+  const endpoint = `https://v3.football.api-sports.io/fixtures?date=${encodeURIComponent(date)}&timezone=Asia%2FRiyadh&league=${leagueId}`;
+
+  let attempt = 0;
+  while (true) {
+    const res = await fetch(endpoint, {
+      headers: {
+        "x-apisports-key": key,
+        "Accept": "application/json"
+      }
+    });
+
+    const headersRate = extractRateHeaders(res.headers);
+    const updatedRate = mergeRateInfo(rateState.current, headersRate);
+    rateState.current = updatedRate;
+
+    const payload = await safeParseJson(res);
+    const apiErrors = normalizeApiErrors(payload?.errors);
+
+    if (res.status === 429 && attempt < MAX_RETRIES_ON_429) {
+      attempt += 1;
+      const retryAfterSec = Number(res.headers.get("retry-after"));
+      const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(retryAfterSec * 1000, 4000)
+        : 1500;
+      await sleep(waitMs);
+      continue;
+    }
+
+    if (!res.ok || apiErrors.length > 0) {
+      const classified = classifyProviderError(apiErrors, res.status);
+      const err = new Error(classified.message);
+      err.code = classified.code;
+      err.httpStatus = classified.status;
+      err.providerErrors = apiErrors;
+      throw err;
+    }
+
+    const fixtures = Array.isArray(payload?.response) ? payload.response : [];
+    memoryCache.set(cacheKey, { ts: Date.now(), data: fixtures });
+    return { fixtures, fromCache: false };
+  }
+}
+
+function buildRateHeaders(rateInfo) {
+  const out = {};
+  if (rateInfo.minuteRemaining !== null) {
+    out["X-RateLimit-Remaining"] = String(rateInfo.minuteRemaining);
+    out["x-ratelimit-remaining"] = String(rateInfo.minuteRemaining);
+  }
+  if (rateInfo.dailyRemaining !== null) {
+    out["x-ratelimit-requests-remaining"] = String(rateInfo.dailyRemaining);
+  }
+  return out;
 }
 
 export async function onRequestOptions() {
@@ -93,97 +273,156 @@ export async function onRequestGet(context) {
   }
 
   const leagueParam = (url.searchParams.get("league") || "all").toLowerCase();
-  const cacheKey = `${date}:${leagueParam}`;
-  const cached = memoryCache.get(cacheKey);
+  const bundleKey = `bundle:${date}:${leagueParam}`;
   const now = Date.now();
 
-  if (cached && now - cached.ts < CACHE_TTL_MS) {
+  const cachedBundle = memoryCache.get(bundleKey);
+  if (cachedBundle && now - cachedBundle.ts < CACHE_TTL_MS) {
     return jsonResponse(
       {
-        response: cached.response,
-        results: cached.response.length,
+        response: cachedBundle.data,
+        results: cachedBundle.data.length,
         date,
-        cached: true
+        cached: true,
+        rateLimit: cachedBundle.rateLimit || null
       },
       200,
       {
         "Cache-Control": "public, max-age=60, s-maxage=600, stale-while-revalidate=300",
-        "X-Cache": "HIT"
+        "X-Cache": "HIT",
+        ...buildRateHeaders(cachedBundle.rateLimit || { minuteRemaining: null, dailyRemaining: null })
       }
     );
   }
 
-  try {
-    const targetIds = LEAGUE_IDS[leagueParam] || Object.values(LEAGUE_IDS).flat();
-    const baseUrl = `https://v3.football.api-sports.io/fixtures?date=${encodeURIComponent(date)}&timezone=Asia%2FRiyadh`;
-
-    const responses = await Promise.all(
-      targetIds.map(async (id) => {
-        const res = await fetch(`${baseUrl}&league=${id}`, {
-          headers: {
-            "x-apisports-key": key,
-            "Accept": "application/json"
-          }
-        });
-
-        const payload = await safeParseJson(res);
-
-        if (!res.ok) {
-          throw new Error(`API_HTTP_${res.status}`);
-        }
-        if (payload?.errors && typeof payload.errors === "object" && Object.keys(payload.errors).length) {
-          const errMsg = Object.values(payload.errors).join(" | ");
-          throw new Error(`API_ERROR: ${errMsg}`);
-        }
-        return Array.isArray(payload?.response) ? payload.response : [];
-      })
-    );
-
-    const merged = responses.flat();
-    memoryCache.set(cacheKey, { ts: now, response: merged });
-
+  if (inFlightRequests.has(bundleKey)) {
+    const shared = await inFlightRequests.get(bundleKey);
     return jsonResponse(
       {
-        response: merged,
-        results: merged.length,
+        response: shared.response,
+        results: shared.response.length,
         date,
-        cached: false
+        cached: true,
+        deduped: true,
+        rateLimit: shared.rateLimit || null
       },
       200,
       {
         "Cache-Control": "public, max-age=60, s-maxage=600, stale-while-revalidate=300",
-        "X-Cache": "MISS"
+        "X-Cache": "COALESCED",
+        ...buildRateHeaders(shared.rateLimit || { minuteRemaining: null, dailyRemaining: null })
       }
     );
+  }
+
+  const task = (async () => {
+    const targetIds = LEAGUE_IDS[leagueParam] || Object.values(LEAGUE_IDS).flat();
+    const rateState = { current: { minuteRemaining: null, dailyRemaining: null } };
+    const merged = [];
+    const partialErrors = [];
+    let liveFetchedCount = 0;
+
+    for (let i = 0; i < targetIds.length; i += 1) {
+      const leagueId = targetIds[i];
+      try {
+        const result = await fetchLeagueFixturesSequential(date, leagueId, key, rateState);
+        merged.push(...result.fixtures);
+        if (!result.fromCache) {
+          liveFetchedCount += 1;
+          if (i < targetIds.length - 1) {
+            await sleep(REQUEST_SPACING_MS);
+          }
+        }
+      } catch (err) {
+        const staleLeague = memoryCache.get(`league:${date}:${leagueId}`);
+        if (staleLeague && Date.now() - staleLeague.ts < STALE_CACHE_TTL_MS) {
+          merged.push(...staleLeague.data);
+          partialErrors.push({
+            leagueId,
+            code: err?.code || "API_ERROR",
+            message: err?.message || "تعذر التحديث الفوري للبطولة، تم استخدام كاش سابق.",
+            stale: true
+          });
+        } else {
+          partialErrors.push({
+            leagueId,
+            code: err?.code || "API_ERROR",
+            message: err?.message || "تعذر جلب البطولة.",
+            providerErrors: err?.providerErrors || []
+          });
+        }
+      }
+    }
+
+    if (merged.length === 0 && partialErrors.length > 0) {
+      const primary = partialErrors[0];
+      const err = new Error(primary.message);
+      err.code = primary.code;
+      err.httpStatus = primary.code === "RATE_LIMIT" || primary.code === "QUOTA_EXCEEDED" ? 429 : 502;
+      err.details = partialErrors;
+      err.rateLimit = rateState.current;
+      throw err;
+    }
+
+    const payload = {
+      response: merged,
+      results: merged.length,
+      date,
+      cached: liveFetchedCount === 0,
+      rateLimit: rateState.current,
+      partialErrors: partialErrors.length ? partialErrors : undefined
+    };
+
+    memoryCache.set(bundleKey, {
+      ts: Date.now(),
+      data: merged,
+      rateLimit: rateState.current
+    });
+
+    return payload;
+  })();
+
+  inFlightRequests.set(bundleKey, task);
+
+  try {
+    const result = await task;
+    return jsonResponse(result, 200, {
+      "Cache-Control": "public, max-age=60, s-maxage=600, stale-while-revalidate=300",
+      "X-Cache": result.cached ? "HIT" : "MISS",
+      ...buildRateHeaders(result.rateLimit || { minuteRemaining: null, dailyRemaining: null })
+    });
   } catch (err) {
-    if (cached && Array.isArray(cached.response)) {
+    const rateInfo = err?.rateLimit || { minuteRemaining: null, dailyRemaining: null };
+    if (cachedBundle && now - cachedBundle.ts < STALE_CACHE_TTL_MS) {
       return jsonResponse(
         {
-          response: cached.response,
-          results: cached.response.length,
+          response: cachedBundle.data,
+          results: cachedBundle.data.length,
           date,
           stale: true,
-          warning: "تعذر الاتصال الفوري بالمزود، تم عرض آخر بيانات محفوظة."
+          error: err?.code || "API_ERROR",
+          warning: err?.message || "تم عرض آخر بيانات محفوظة مؤقتًا.",
+          rateLimit: rateInfo
         },
         200,
-        { "X-Cache": "STALE" }
+        {
+          "X-Cache": "STALE",
+          ...buildRateHeaders(rateInfo)
+        }
       );
     }
 
-    const msg = String(err?.message || "");
-    const isHtml = msg.startsWith("HTML_RESPONSE_");
-    const isRateLimit = /rate|limit|quota|429/i.test(msg);
-
     return jsonResponse(
       {
-        error: isHtml ? "UPSTREAM_HTML" : isRateLimit ? "RATE_LIMIT" : "UPSTREAM_ERROR",
-        message: isHtml
-          ? "مزود البيانات أو الخادم أعاد صفحة HTML بدل JSON. تحقق من إعدادات Cloudflare Pages Functions أو حالة المزود."
-          : isRateLimit
-          ? "تم الوصول إلى حد طلبات API المسموح حاليًا. يُعاد المحاولة تلقائيًا."
-          : "تعذر جلب المباريات من مزود البيانات حاليًا."
+        error: err?.code || "API_ERROR",
+        message: err?.message || "تعذر جلب المباريات من مزود البيانات.",
+        details: err?.details || undefined,
+        rateLimit: rateInfo
       },
-      isRateLimit ? 429 : 502
+      err?.httpStatus || 502,
+      buildRateHeaders(rateInfo)
     );
+  } finally {
+    inFlightRequests.delete(bundleKey);
   }
 }
